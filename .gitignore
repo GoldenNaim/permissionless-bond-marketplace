@@ -1,0 +1,4 @@
+contracts/.DS_Store
+/contracts/artifacts
+contracts/test.sol
+contracts/Lock.sol
