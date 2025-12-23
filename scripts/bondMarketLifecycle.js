@@ -171,6 +171,9 @@ async function main() {
         - Final market.amountAvailable:
             15,000 − (4,950 + 5,210.52631579)
     */
+
+    await network.provider.send("evm_increaseTime", [1800]); // 1800 secondes = 30 min ( for the TWAP )
+    await network.provider.send("evm_mine");
     
     console.log("✔ User USDC balance : ",Number(await USDC.balanceOf(user)) / 10 ** Number(USDC_DECIMALS));
     
