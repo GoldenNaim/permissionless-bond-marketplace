@@ -7,6 +7,8 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/utils/math/Math.sol";
 
+import "./libs/TickMath.sol";
+
 import "./utils/events.sol";
 import "./utils/interfaces.sol";
 import "./utils/structures.sol";
@@ -33,12 +35,14 @@ contract BondMarketPlace is ReentrancyGuard {
     address     public  treasury;
     bool        public  isUpdated;
     
-    int24       constant MIN_TICK = -887272;
-    int24       constant MAX_TICK =  887272;
+    int24       constant    MIN_TICK    = -887272;
+    int24       constant    MAX_TICK    =  887272;
 
+    uint32      public twapPeriod;
     uint256     public bondId;
     uint256     public bondMarketId;
     uint256     public depositFeeBps;
+    uint256     public slippageBps;
     
     mapping(uint256 => BondMarketDetails)   public  bondMarket;
     mapping(uint256 => Bond)                public  bond;
@@ -57,7 +61,9 @@ contract BondMarketPlace is ReentrancyGuard {
         discountEngine  =   IDiscountEngine(address(new DiscountEngine()));
         depositFeeBps   =   _depositFeeBps;
         treasury        =   _treasury;
-        owner = msg.sender;
+        twapPeriod      =   5 minutes;
+        slippageBps     =   200;
+        owner           =   msg.sender;
     }
 
     function updateDex(address _factory, address _positionManager) external onlyOwner {
@@ -70,11 +76,21 @@ contract BondMarketPlace is ReentrancyGuard {
     }
 
     function updateDepositFee(uint256 _depositFeeBps) external onlyOwner {
+        if(_depositFeeBps > 1000) revert BpsTooHigh();
         depositFeeBps   =   _depositFeeBps;
     }
 
     function updateDiscountEngine(address _discountEngine) external onlyOwner {
         discountEngine  =   IDiscountEngine(_discountEngine);
+    }
+
+    function updateTwapPeriod(uint32 _period) external onlyOwner {
+        twapPeriod      =   _period;
+    }
+
+    function updateSlippageBps(uint256 _slippageBps) external onlyOwner {
+        if(_slippageBps > 1000) revert BpsTooHigh();
+        slippageBps     =   _slippageBps;
     }
 
     /// @notice Creates a new bond market
@@ -117,27 +133,34 @@ contract BondMarketPlace is ReentrancyGuard {
         bondMarketId++;
     }
 
-    /// @notice Returns the spot price of one base token in terms of the other token in a V3 pool
-    /// @dev The returned price is scaled to 1e18 for fixed-point precision
+    /// @notice Returns the time-weighted average price (TWAP) of one base token  denominated in the other token for a V3 pool
+    /// @dev The TWAP is computed over a defined observation window and scaled to 1e18 for fixed-point precision
     /// @param _pool Address of the V3 pool
     /// @param _baseToken Address of the token for which the price is requested (example : 1 baseToken = ? quoteToken)
     /// @return priceX18 Spot price scaled by 1e18
-    function _getSpotPrice(address _pool, address _baseToken) internal view returns (uint256) {
-        IUniswapV3Pool p    = IUniswapV3Pool(_pool);
+    function _getTwapPrice(address _pool, address _baseToken) internal view returns (uint256) {
+        IUniswapV3Pool p            = IUniswapV3Pool(_pool);
+        uint32[] memory secondsAgos = new uint32[](2);
+        secondsAgos[0]              = twapPeriod;
+        secondsAgos[1]              = 0;
 
-        (uint160 sqrtPriceX96, , , , , , ) = p.slot0();
+        (int56[] memory tickCumulatives, )  =   p.observe(secondsAgos);
 
-        uint256 priceX192   = uint256(sqrtPriceX96) * uint256(sqrtPriceX96);
-        address token0      = p.token0();
-        address token1      = p.token1();
-        uint8 baseDecimals  = IERC20Metadata(_baseToken).decimals();
+        int56 tickCumulativesDelta          =   tickCumulatives[1] - tickCumulatives[0];
+        int24 arithmeticMeanTick            =   int24(tickCumulativesDelta / int56(uint56(twapPeriod)));
+        uint160 sqrtPriceX96                =   TickMath.getSqrtRatioAtTick(arithmeticMeanTick);
+        uint256 priceX192                   =   uint256(sqrtPriceX96) * uint256(sqrtPriceX96);
+        
+        address token0      =   p.token0();        
+        uint8 baseDecimals  =   IERC20Metadata(_baseToken).decimals();
+        
         uint8 quoteDecimals;
 
         if (_baseToken == token0) {
-            quoteDecimals   = IERC20Metadata(token1).decimals();
+            quoteDecimals = IERC20Metadata(p.token1()).decimals();
             return Math.mulDiv(priceX192, 10 ** baseDecimals * 1e18, (uint256(1) << 192) * (10 ** quoteDecimals));
         } else {
-            quoteDecimals   = IERC20Metadata(token0).decimals();
+            quoteDecimals = IERC20Metadata(token0).decimals();
             return Math.mulDiv((uint256(1) << 192), 10 ** baseDecimals * 1e18, priceX192 * (10 ** quoteDecimals));
         }
     }
@@ -148,7 +171,7 @@ contract BondMarketPlace is ReentrancyGuard {
     /// @param _baseAmount Amount of baseToken to supply as liquidity, in baseToken decimals
     /// @param _quoteAmount Amount of quoteToken to supply as liquidity, in quoteToken decimals
     /// @return tokenId The identifier of the minted V3 position NFT
-    function _mintLiquidity(BondMarketDetails memory market, uint256 _baseAmount, uint256 _quoteAmount) internal returns(uint256 tokenId) {
+    function _mintLiquidity(BondMarketDetails memory market, uint256 _baseAmount, uint256 _quoteAmount) internal returns(uint256 tokenId, uint256 baseUsed, uint256 quoteUsed) {
         IUniswapV3Pool pool     = IUniswapV3Pool(market.pool);
         int24 tickSpacing       = pool.tickSpacing();
         int24 tickLower         = (MIN_TICK / tickSpacing) * tickSpacing;
@@ -168,7 +191,7 @@ contract BondMarketPlace is ReentrancyGuard {
         IERC20(market.token).forceApprove(address(positionManager), _baseAmount);
         IERC20(market.quoteToken).forceApprove(address(positionManager), _quoteAmount);
 
-        (tokenId,,,) = positionManager.mint(INonfungiblePositionManager.MintParams({
+        (tokenId, ,amount0, amount1) = positionManager.mint(INonfungiblePositionManager.MintParams({
             token0:         pool.token0(),
             token1:         pool.token1(),
             fee:            pool.fee(),
@@ -176,11 +199,19 @@ contract BondMarketPlace is ReentrancyGuard {
             tickUpper:      tickUpper,
             amount0Desired: amount0,
             amount1Desired: amount1,
-            amount0Min:     amount0 * 98 / 100,
-            amount1Min:     amount1 * 98 / 100,
+            amount0Min:     amount0 * (10_000 - slippageBps) / 10_000,
+            amount1Min:     amount1 * (10_000 - slippageBps) / 10_000,
             recipient:      treasury,
             deadline:       block.timestamp
         }));
+
+        if (market.token == pool.token0()) {
+            baseUsed = amount0;
+            quoteUsed = amount1;
+        } else {
+            baseUsed = amount1;
+            quoteUsed = amount0;
+        }
     }
 
     /// @notice Buy a bond by paying the market quote token and locking it for a given duration.
@@ -196,10 +227,11 @@ contract BondMarketPlace is ReentrancyGuard {
         
         BondMarketDetails storage market    =   bondMarket[_marketId];
         if(market.closedAt > 0 || market.owner == address(0)) revert MarketClosedOrInvalid();
+        if(market.configuration.startAt > block.timestamp || market.configuration.stopAt < block.timestamp) revert MarketNotActive();
         if(_minAmountOut >= market.amountAvailable) revert AmountNotAvailable();
 
         uint256 discountBps     =   discountEngine.getDiscount(_lock, market.configuration);
-        uint256 spotPrice       =   _getSpotPrice(market.pool, market.token);
+        uint256 spotPrice       =   _getTwapPrice(market.pool, market.token);
         uint256 discountedPrice =   spotPrice * (10_000 - discountBps) / 10_000;
         // Net amount after applying deposit fees (in basis points)
         uint256 amountIn        =   _amountIn * (10_000 - depositFeeBps) / 10_000;
@@ -214,8 +246,18 @@ contract BondMarketPlace is ReentrancyGuard {
         // Receive token
         IERC20(market.quoteToken).safeTransferFrom(msg.sender, address(this), _amountIn);
         // Mint LP
-        uint256 LPTokenId       =   _mintLiquidity(market, LPAmount, amountIn);
-        
+        (uint256 LPTokenId, uint256 baseUsed, uint256 quoteUsed)    =   _mintLiquidity(market, LPAmount, amountIn);
+        // Return unused (dust) tokens from LP mint back to market availability
+        if (baseUsed < LPAmount) {
+            market.amountAvailable += LPAmount - baseUsed;
+        }
+        // Refund unused (dust) quote tokens to the user after LP mint
+        // Example: the user sends 100 USDC, but Uniswap uses less ( 99 USDC ) when adding liquidity :
+        // the remaining USDC is returned to the market owner
+        if (quoteUsed < amountIn) {
+            IERC20(market.quoteToken).safeTransfer(market.owner, amountIn - quoteUsed);
+        }
+
         // Create Bond
         bond[bondId]            =   Bond({
             owner:                  msg.sender,
