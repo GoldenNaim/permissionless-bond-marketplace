@@ -84,6 +84,9 @@ contract BondMarketPlace is ReentrancyGuard {
         discountEngine  =   IDiscountEngine(_discountEngine);
     }
 
+    /// @notice Updates the TWAP observation period
+    /// @dev When the TWAP period is updated, the observation cardinality of all related V3 pools must
+    ///      be updated accordingly to ensure sufficient historical observations are available for TWAP computation
     function updateTwapPeriod(uint32 _period) external onlyOwner {
         twapPeriod      =   _period;
     }
